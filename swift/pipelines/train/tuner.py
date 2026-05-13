@@ -386,4 +386,16 @@ class TunerMixin:
                 args.galore_target_modules += find_embedding(model)
         if is_deepspeed_zero3_enabled():
             _patch_modules_to_save_zero3()
+        if getattr(args, 'compile_llm_body', False):
+            from swift.model import get_llm_model
+            model_meta = getattr(model, 'model_meta', None)
+            if model_meta is not None:
+                llm_body = get_llm_model(model, model_meta=model_meta, inner_backbone=True)
+            else:
+                llm_body = getattr(model, 'model', model)
+            compile_kwargs = {'backend': args.compile_llm_body_backend or 'inductor'}
+            if args.compile_llm_body_mode is not None:
+                compile_kwargs['mode'] = args.compile_llm_body_mode
+            logger.info(f'Compiling LLM body with torch.compile: {llm_body.__class__.__name__}, {compile_kwargs}')
+            llm_body.compile(**compile_kwargs)
         return model
