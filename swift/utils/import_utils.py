@@ -45,6 +45,10 @@ def is_flash_attn_3_available():
             and importlib.util.find_spec('flash_attn_interface') is not None)
 
 
+def is_flash_attn_4_available():
+    return importlib.util.find_spec('flash_attn.cute') is not None
+
+
 def is_flash_attn_2_available():
     return importlib.util.find_spec('flash_attn') is not None
 

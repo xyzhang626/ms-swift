@@ -41,23 +41,36 @@ class PerfMetricsLogCallback(TrainerCallback):
         self.elapsed = 0.0
         self.step_start_time = None
 
-    def on_init_end(self, args: 'TrainingArguments', state: TrainerState, control: TrainerControl, **kwargs):
 
-        # Top priority. Specify by ENV
-        tflops = get_env_args('DEVICE_TFLOPS', int, None)
+    def _init_device_tflops(self, args=None, model=None):
+        """Initialize total theoretical TFLOPS for all visible devices.
+
+        Some resume paths add this callback after `on_init_end`, so initialize
+        lazily as well to avoid None MFU crashes.
+        """
+        tflops = get_env_args('DEVICE_TFLOPS', float, None)
         device_count = max(get_device_count(), 1)
-        if tflops is not None:
-            logger.info(f"Specify theoretical max TFLOPS through ENV 'DEVICE_TFLOPS'. [{tflops} TFLOPS]")
-        else:
-            # Run a estimating test.
-            dtype = kwargs.get('model').dtype
+        if tflops is None:
+            try:
+                mapped_flops = self._retrieve_flops_from_map(torch.cuda)
+                if mapped_flops is not None:
+                    tflops = mapped_flops / 1e12
+                    logger.info(f"Use device TFLOPS from lookup table. [{tflops} TFLOPS]")
+            except Exception as e:
+                logger.warning(f'Failed to lookup device TFLOPS: {e}')
+        if tflops is None and model is not None:
+            dtype = getattr(model, 'dtype', torch.bfloat16)
             device = torch.device(get_current_device())
             logger.info(f'Estimating device TFLOPS baseline. Device: [{device}] dtype: [{dtype}]')
             tflops = self._estimate_device_tflops_by_dtype(device, dtype)
             logger.info(f'Estimate test finished. [{tflops} TFLOPS] Device count: [{device_count}]')
-        # TODO Collect comprehensive TFLOPS data. Then provide a fallback strategy based on lookup tables.
-
+        if tflops is None:
+            tflops = 2250.0
+            logger.warning('DEVICE_TFLOPS was not found and lookup/estimate failed; falling back to 2250 TFLOPS per GPU.')
         self.device_tflops = tflops * device_count
+
+    def on_init_end(self, args: 'TrainingArguments', state: TrainerState, control: TrainerControl, **kwargs):
+        self._init_device_tflops(args, kwargs.get('model'))
 
     def on_step_begin(self, args: 'TrainingArguments', state: TrainerState, control: TrainerControl, **kwargs):
         self.step_start_time = time.time()
@@ -68,9 +81,19 @@ class PerfMetricsLogCallback(TrainerCallback):
     def on_log(self, args: 'TrainingArguments', state: TrainerState, control: TrainerControl, logs=None, **kwargs):
         total_flos = getattr(state, 'total_flos', 0)
         actual_flops = total_flos / self.elapsed
+        if self.device_tflops is None:
+            self._init_device_tflops(args, kwargs.get('model'))
         theoretical_max_flops = self.device_tflops * 1e12
         mfu = actual_flops / theoretical_max_flops
         logger.debug(f'Total_flos[{total_flos}] elapsed_time[{self.elapsed}]sec Average MFU[{mfu}]')
+        # Keep a direct perf_log line in stdout/stderr because ms-swift's PrinterCallback
+        # may serialize/print logs before custom callbacks mutate the logs dict.
+        logger.info(
+            f'perf_log step={state.global_step} total_flos={total_flos} '
+            f'elapsed={self.elapsed:.6f}s actual_tflops={actual_flops / 1e12:.6f} '
+            f'device_tflops={self.device_tflops:.6f} MFU={mfu:.6f}')
+        logs['perf_log_elapsed(s)'] = round(self.elapsed, 6)
+        logs['perf_log_actual_TFLOPS'] = round(actual_flops / 1e12, 6)
         logs['MFU'] = round(mfu, 6)
 
     @staticmethod

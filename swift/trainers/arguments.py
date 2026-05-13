@@ -147,6 +147,10 @@ class TrainArgumentsMixin:
     dataloader_persistent_workers: bool = False
     dataloader_prefetch_factor: Optional[int] = None
     use_liger_kernel: bool = False
+    liger_kernel_config: Optional[Union[dict, str]] = None
+    compile_llm_body: bool = False
+    compile_llm_body_backend: str = 'inductor'
+    compile_llm_body_mode: Optional[str] = None
 
     # extra
     check_model: bool = True
@@ -257,6 +261,13 @@ class TrainArgumentsMixin:
             self.vit_gradient_checkpointing = self.gradient_checkpointing
         if self.gradient_checkpointing_kwargs:
             self.gradient_checkpointing_kwargs = json_parse_to_dict(self.gradient_checkpointing_kwargs)
+        if self.liger_kernel_config:
+            self.liger_kernel_config = json_parse_to_dict(self.liger_kernel_config)
+        if self.compile_llm_body and (getattr(self, 'torch_compile', False)
+                                      or getattr(self, 'torch_compile_backend', None)
+                                      or getattr(self, 'torch_compile_mode', None)):
+            raise ValueError('compile_llm_body compiles only the LLM body; do not also set torch_compile, '
+                             'torch_compile_backend, or torch_compile_mode, which compile the whole model.')
         self._init_liger()
         if self.dataloader_num_workers is None:
             if platform.system() == 'Windows':

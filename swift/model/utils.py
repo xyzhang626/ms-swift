@@ -17,6 +17,7 @@ from typing import List, Optional, TypeVar, Union
 
 from swift.utils import (HfConfigFactory, Processor, deep_getattr, get_dist_setting, get_env_args, get_logger, is_mp,
                          to_device)
+from swift.utils.fa4_patch import ensure_flash_attention_4_registered
 
 logger = get_logger()
 
@@ -40,12 +41,42 @@ class AttnImpl:
         if attn_impl is None:
             return
         logger.info(f'attn_impl: {attn_impl}')
-        use_flash_attn = AttnImpl.to_use_flash_attn(attn_impl)
-        if use_flash_attn:
-            attn_impl = 'flash_attention_2'
         if isinstance(attn_impl_keys, str):
             attn_impl_keys = [attn_impl_keys]
         attn_impl_keys = attn_impl_keys or AttnImpl.attn_impl_keys
+        if attn_impl == 'flash_attention_4':
+            if not ensure_flash_attention_4_registered():
+                raise ImportError('flash_attention_4 requested but flash-attn-4 is not importable. Install flash-attn-4[cu13].')
+            if os.getenv('SWIFT_FA4_VISION', '0').lower() in {'1', 'true', 'yes', 'on'}:
+                for key in attn_impl_keys:
+                    HfConfigFactory.set_config_attr(config, key, attn_impl, include_vit=True, ensure_set=False)
+                for key in AttnImpl.use_flash_attn_keys:
+                    HfConfigFactory.set_config_attr(config, key, False, include_vit=True, ensure_set=False)
+                logger.info('flash_attention_4 requested: SWIFT_FA4_VISION enabled, using FA4 for vision/audio sub-configs')
+                return
+            # FA4 CuTeDSL backward compilation is currently very expensive for
+            # multimodal vision attention variants. Keep the language model on
+            # FA4, but force vision/audio sub-configs back to FA2. This still
+            # allows packed text attention to exercise FA4 while avoiding a
+            # large number of cold JIT compiles from the ViT side.
+            for key in attn_impl_keys:
+                HfConfigFactory.set_config_attr(config, key, attn_impl, include_vit=False, ensure_set=False)
+                for vision_key in HfConfigFactory.vision_keys:
+                    vision_config = getattr(config, vision_key, None)
+                    if vision_config is not None:
+                        HfConfigFactory.set_config_attr(
+                            vision_config, key, 'flash_attention_2', include_vit=True, ensure_set=False)
+            for key in AttnImpl.use_flash_attn_keys:
+                HfConfigFactory.set_config_attr(config, key, False, include_vit=False, ensure_set=False)
+                for vision_key in HfConfigFactory.vision_keys:
+                    vision_config = getattr(config, vision_key, None)
+                    if vision_config is not None:
+                        HfConfigFactory.set_config_attr(vision_config, key, True, include_vit=True, ensure_set=False)
+            logger.info('flash_attention_4 requested: forcing vision/audio sub-config attention to flash_attention_2')
+            return
+        use_flash_attn = AttnImpl.to_use_flash_attn(attn_impl)
+        if use_flash_attn:
+            attn_impl = 'flash_attention_2'
         for key in attn_impl_keys:
             HfConfigFactory.set_config_attr(config, key, attn_impl, include_vit=True, ensure_set=False)
         for key in AttnImpl.use_flash_attn_keys:
